@@ -591,6 +591,11 @@ final class SyncFields
                 // The native model uses isset() to detect supplied custom fields.
                 $value = '';
             }
+            if ($field['kind'] === 'boolean' && is_bool($value))
+            {
+                // Write the GLPI Yes/No value as 0 or 1. Read-back validation still uses booleans.
+                $value = (int) $value;
+            }
 
             if ($field['container'] !== null)
             {

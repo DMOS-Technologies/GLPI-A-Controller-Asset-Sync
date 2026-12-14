@@ -69,6 +69,8 @@ class SyncPlan
             'fields' => array_values($fieldsB + $flagFields),
             'include_error_details' => true,
             'include_unresolved_dropdowns' => true,
+            'include_unresolved_booleans' => true,
+            'boolean_values_as_integers' => true,
         ]);
         self::checkResponse($probe, $fieldsB + $flagFields);
         if (!is_bool($probe['exists'] ?? null))
@@ -124,15 +126,24 @@ class SyncPlan
             }
 
             $a = $valuesA[$idA]['value'];
-            $b = $create ? null : $valuesB[$idB]['value'];
+            $valueB = $valuesB[$idB] ?? [];
+            $rawB = $create ? null : $valueB['value'];
+            $b = $rawB;
             $typeA = $valuesA[$idA]['kind'];
-            $typeB = $valuesB[$idB]['kind'] ?? null;
+            $typeB = $valueB['kind'] ?? null;
             // The probe returns no values for new assets, so use the saved GLPI search type.
             if ($create && ($fieldsB[$idB]['datatype'] ?? null) === 'bool')
             {
                 $typeB = 'boolean';
             }
             $typesB[$idB] = $typeB;
+            $invalidBoolean = is_array($b) && array_key_exists('unresolved_boolean', $b);
+            if ($typeB === 'boolean' && !$invalidBoolean)
+            {
+                // Keep the probe value for the apply check. Use booleans for comparisons and mappings.
+                $b = self::booleanFromAgent($b, $fieldsB[$idB]);
+                $valueB['value'] = $b;
+            }
             $notesA = $typeA === 'notes';
             $notesB = SyncNotes::isField($fieldsB[$idB]);
             if ($notesA !== $notesB)
@@ -144,10 +155,19 @@ class SyncPlan
                 ]);
             }
 
-            if (is_array($b) && array_key_exists('unresolved_dropdown', $b))
+            if ($invalidBoolean)
+            {
+                $replacement = self::unresolvedBooleanReplacement($direction, $a, $valueB, $fieldsA[$idA], $fieldsB[$idB]);
+                // Agent B rechecks this marker under the row lock before saving the replacement.
+                $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $rawB];
+                self::addWrite($writeB, $fieldsB[$idB], $replacement);
+                $b = $replacement;
+                $writtenB[$key] = $idB;
+            }
+            elseif (is_array($b) && array_key_exists('unresolved_dropdown', $b))
             {
                 $replacement = self::unresolvedDropdownReplacement(
-                    $direction, $valuesA[$idA], $valuesB[$idB], $fieldsA[$idA], $fieldsB[$idB],
+                    $direction, $valuesA[$idA], $valueB, $fieldsA[$idA], $fieldsB[$idB],
                 );
                 // B checks the marker under its lock. Only the replacement becomes a synced value.
                 $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $b];
@@ -179,7 +199,7 @@ class SyncPlan
                     }
                     else
                     {
-                        $direction = self::newerDirection($valuesA[$idA], $valuesB[$idB], $previous[$key] ?? null, $fieldsA[$idA], $fieldsB[$idB], 'merge_notes');
+                        $direction = self::newerDirection($valuesA[$idA], $valueB, $previous[$key] ?? null, $fieldsA[$idA], $fieldsB[$idB], 'merge_notes');
                     }
                 }
 
@@ -231,7 +251,7 @@ class SyncPlan
                     {
                         // For a recorded blank, fill A only when field history selects B.
                         $historyDirection = self::newerDirection(
-                            $valuesA[$idA], $valuesB[$idB], null, $fieldsA[$idA], $fieldsB[$idB], 'conflict',
+                            $valuesA[$idA], $valueB, null, $fieldsA[$idA], $fieldsB[$idB], 'conflict',
                         );
                         $direction = $historyDirection === 'b_to_a' ? 'b_to_a' : null;
                     }
@@ -243,14 +263,14 @@ class SyncPlan
                 elseif ($direction === 'newer_edit')
                 {
                     $direction = self::newerDirection(
-                        $valuesA[$idA], $valuesB[$idB], $previousFieldSnapshot, $fieldsA[$idA], $fieldsB[$idB],
+                        $valuesA[$idA], $valueB, $previousFieldSnapshot, $fieldsA[$idA], $fieldsB[$idB],
                     );
                 }
                 if ($direction === 'a_to_b')
                 {
                     if (!self::matchesDestination($a, $b, $typeB))
                     {
-                        $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $b];
+                        $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $rawB];
                         $b = $typeB === null ? $a : self::destinationValue($a, $typeB, $fieldsB[$idB], 'b', $fieldsA[$idA]);
                         $writeValue = $typeB === 'boolean' ? $b : $a;
                         self::addWrite($writeB, $fieldsB[$idB], $writeValue);
@@ -261,7 +281,7 @@ class SyncPlan
                 {
                     if (!self::matchesDestination($b, $a, $typeA))
                     {
-                        $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $b];
+                        $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $rawB];
                         self::addWrite($writeA, $fieldsA[$idA], $b);
                         $a = self::destinationValue($b, $typeA, $fieldsA[$idA], 'a', $fieldsB[$idB]);
                     }
@@ -283,15 +303,14 @@ class SyncPlan
             if (!$create)
             {
                 $current = $valuesB[$id] ?? [];
-                if (($current['kind'] ?? null) !== 'boolean' || !array_key_exists('value', $current)
-                    || ($current['value'] !== null && !is_bool($current['value'])))
+                if (($current['kind'] ?? null) !== 'boolean' || !array_key_exists('value', $current))
                 {
                     throw new SyncProblem('Agent B did not return a valid Yes/No value for a configured flag.', details: [
                         'field_b' => self::fieldLabel($field),
                         'next_step' => 'Check that the selected flag is still an accessible Yes/No field on GLPI B.',
                     ]);
                 }
-                if ($current['value'] === true)
+                if (self::booleanFromAgent($current['value'], $field) === true)
                 {
                     continue;
                 }
@@ -325,7 +344,7 @@ class SyncPlan
 
             // An explicit mapping already handles this source reference, even if the B option ID differs.
             $initial = $create ? SyncFields::populatedNativeReferences($asset, $fieldsA + $writeB) : [];
-            // Send integers only for Yes/No writes. Agent B compares expected values as booleans.
+            // Send integers for Yes/No writes. Expected values use the format returned by the probe.
             $wireWritesB = $writeB;
             foreach ($writeB as $id => $write)
             {
@@ -343,6 +362,7 @@ class SyncPlan
                 'values' => array_values($wireWritesB),
                 'expected' => array_values($expectedB),
                 'include_error_details' => true,
+                'boolean_values_as_integers' => true,
             ]);
             $initialById = [];
             foreach ($initial as $entryToCopy)
@@ -368,7 +388,12 @@ class SyncPlan
                 {
                     if (array_key_exists($idB, $appliedValues))
                     {
-                        $snapshot[$key]['b'] = self::fingerprint($appliedValues[$idB]);
+                        $value = $appliedValues[$idB];
+                        if ($typesB[$idB] === 'boolean')
+                        {
+                            $value = self::booleanFromAgent($value, $fieldsB[$idB]);
+                        }
+                        $snapshot[$key]['b'] = self::fingerprint($value);
                     }
                 }
             }
@@ -525,6 +550,62 @@ class SyncPlan
                 'next_step' => 'Review the saved mappings and flags before retrying.',
             ]);
         }
+    }
+
+    private static function booleanFromAgent(mixed $value, array $field): ?bool
+    {
+        if ($value === null || is_bool($value))
+        {
+            // Older Agent B versions send JSON booleans.
+            return $value;
+        }
+        if ($value === 0 || $value === 1)
+        {
+            return (bool) $value;
+        }
+        throw new SyncProblem('Agent B did not return a valid Yes/No value.', details: [
+            'side' => 'b',
+            'field' => self::fieldLabel($field, $field['id']),
+            'next_step' => 'Check the stored Yes/No value and the Agent B plugin version, then retry.',
+        ]);
+    }
+
+    private static function unresolvedBooleanReplacement(
+        string $direction,
+        mixed $valueA,
+        array $valueB,
+        array $fieldA,
+        array $fieldB,
+    ): bool
+    {
+        $details = ['side' => 'b', 'field' => self::fieldLabel($fieldB, $fieldB['id'])];
+        $marker = $valueB['value'];
+        $token = $marker['unresolved_boolean'];
+        if (($valueB['kind'] ?? null) !== 'boolean' || count($marker) !== 1
+            || !is_string($token) || preg_match('/\A[0-9a-f]{64}\z/', $token) !== 1)
+        {
+            throw new SyncProblem('Agent B returned an invalid Yes/No recovery value.', details: $details + [
+                'next_step' => 'Check the Agent B plugin version and its logs, then retry.',
+            ]);
+        }
+
+        // Only a fixed A-to-B mapping makes A authoritative when B has an invalid stored value.
+        if ($direction !== 'a_to_b')
+        {
+            throw new SyncProblem('GLPI B has an invalid stored Yes/No value.', details: $details + [
+                'reason' => 'Automatic repair requires an A-to-B mapping with GLPI A as the source.',
+                'next_step' => 'Set the verified Yes/No value in GLPI B, then retry sync.',
+            ]);
+        }
+        $replacement = self::destinationValue($valueA, 'boolean', $fieldB, 'b', $fieldA);
+        if ($replacement === null)
+        {
+            throw new SyncProblem('GLPI B has an invalid stored Yes/No value.', details: $details + [
+                'reason' => 'Automatic repair requires a nonblank Yes/No value from GLPI A.',
+                'next_step' => 'Set the verified Yes/No value in GLPI A, then retry sync.',
+            ]);
+        }
+        return $replacement;
     }
 
     private static function unresolvedDropdownReplacement(
