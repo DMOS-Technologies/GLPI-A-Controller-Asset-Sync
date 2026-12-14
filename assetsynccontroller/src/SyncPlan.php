@@ -96,6 +96,7 @@ class SyncPlan
         $valuesB = $probe['values'] ?? [];
         $writeA = [];
         $writeB = [];
+        $typesB = [];
         // Keep source descriptors locally so a remapped credential is still hidden in a failure.
         $sourcesForB = [];
         $expectedB = [];
@@ -124,10 +125,15 @@ class SyncPlan
 
             $a = $valuesA[$idA]['value'];
             $b = $create ? null : $valuesB[$idB]['value'];
+            $typeA = $valuesA[$idA]['kind'];
             $typeB = $valuesB[$idB]['kind'] ?? null;
-            // A fixed A-to-B mapping must fill a blank dropdown even if an old snapshot records the mismatch.
-            $fillBlankDropdownFromA = $direction === 'a_to_b' && $b === null && $typeB === 'dropdown';
-            $notesA = $valuesA[$idA]['kind'] === 'notes';
+            // The probe returns no values for new assets, so use the saved GLPI search type.
+            if ($create && ($fieldsB[$idB]['datatype'] ?? null) === 'bool')
+            {
+                $typeB = 'boolean';
+            }
+            $typesB[$idB] = $typeB;
+            $notesA = $typeA === 'notes';
             $notesB = SyncNotes::isField($fieldsB[$idB]);
             if ($notesA !== $notesB)
             {
@@ -202,35 +208,62 @@ class SyncPlan
                 // New B assets are seeded from A. Ownership rules apply once both records exist.
                 if ($a !== null && $a !== '' && $a !== [])
                 {
-                    self::addWrite($writeB, $fieldsB[$idB], $a);
                     $b = $a;
+                    if ($typeB === 'boolean')
+                    {
+                        $b = self::destinationValue($a, $typeB, $fieldsB[$idB], 'b', $fieldsA[$idA]);
+                    }
+                    self::addWrite($writeB, $fieldsB[$idB], $b);
                     $writtenB[$key] = $idB;
                 }
             }
-            elseif (self::fingerprint($a) !== self::fingerprint($b)
-                && ($fillBlankDropdownFromA || !self::matchesSnapshot($a, $b, $previous[$key] ?? null)))
+            elseif (self::fingerprint($a) !== self::fingerprint($b))
             {
-                if ($direction === 'newer_edit')
+                $previousFieldSnapshot = $previous[$key] ?? null;
+                if (self::matchesSnapshot($a, $b, $previousFieldSnapshot))
                 {
-                    $direction = self::newerDirection($valuesA[$idA], $valuesB[$idB], $previous[$key] ?? null, $fieldsA[$idA], $fieldsB[$idB]);
+                    // A one-way mapping still fills a blank dropdown when the snapshot records the mismatch.
+                    $fillBlankDropdownFromA = $direction === 'a_to_b' && $b === null && $typeB === 'dropdown';
+                    $blankDropdownOnA = $typeA === 'dropdown' && ($a === null || $a === '')
+                        && $b !== null && $b !== '' && $b !== [];
+                    $fillBlankDropdownFromB = $direction === 'b_to_a' && $blankDropdownOnA;
+                    if ($blankDropdownOnA && $direction === 'newer_edit')
+                    {
+                        // For a recorded blank, fill A only when field history selects B.
+                        $historyDirection = self::newerDirection(
+                            $valuesA[$idA], $valuesB[$idB], null, $fieldsA[$idA], $fieldsB[$idB], 'conflict',
+                        );
+                        $direction = $historyDirection === 'b_to_a' ? 'b_to_a' : null;
+                    }
+                    elseif (!$fillBlankDropdownFromA && !$fillBlankDropdownFromB)
+                    {
+                        $direction = null;
+                    }
+                }
+                elseif ($direction === 'newer_edit')
+                {
+                    $direction = self::newerDirection(
+                        $valuesA[$idA], $valuesB[$idB], $previousFieldSnapshot, $fieldsA[$idA], $fieldsB[$idB],
+                    );
                 }
                 if ($direction === 'a_to_b')
                 {
                     if (!self::matchesDestination($a, $b, $typeB))
                     {
                         $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $b];
-                        self::addWrite($writeB, $fieldsB[$idB], $a);
                         $b = $typeB === null ? $a : self::destinationValue($a, $typeB, $fieldsB[$idB], 'b', $fieldsA[$idA]);
+                        $writeValue = $typeB === 'boolean' ? $b : $a;
+                        self::addWrite($writeB, $fieldsB[$idB], $writeValue);
                         $writtenB[$key] = $idB;
                     }
                 }
                 elseif ($direction === 'b_to_a')
                 {
-                    if (!self::matchesDestination($b, $a, $valuesA[$idA]['kind']))
+                    if (!self::matchesDestination($b, $a, $typeA))
                     {
                         $expectedB[$idB] = ['field' => $fieldsB[$idB], 'value' => $b];
                         self::addWrite($writeA, $fieldsA[$idA], $b);
-                        $a = self::destinationValue($b, $valuesA[$idA]['kind'], $fieldsA[$idA], 'a', $fieldsB[$idB]);
+                        $a = self::destinationValue($b, $typeA, $fieldsA[$idA], 'a', $fieldsB[$idB]);
                     }
                 }
                 elseif ($direction !== null)
@@ -267,6 +300,7 @@ class SyncPlan
 
             // Flags have no GLPI A value and apply regardless of the ordinary mapping directions.
             self::addWrite($writeB, $field, true);
+            $typesB[$id] = 'boolean';
         }
 
         if ($create || $writeA !== [] || $writeB !== [])
@@ -291,13 +325,22 @@ class SyncPlan
 
             // An explicit mapping already handles this source reference, even if the B option ID differs.
             $initial = $create ? SyncFields::populatedNativeReferences($asset, $fieldsA + $writeB) : [];
+            // Send integers only for Yes/No writes. Agent B compares expected values as booleans.
+            $wireWritesB = $writeB;
+            foreach ($writeB as $id => $write)
+            {
+                if ($typesB[$id] === 'boolean' && is_bool($write['value']))
+                {
+                    $wireWritesB[$id]['value'] = (int) $write['value'];
+                }
+            }
             $result = yield ($identity + [
                 'operation' => 'apply',
                 'create' => $create,
                 'expected_asset_id' => $expectedAssetId,
                 'initial_native' => $initialNative,
                 'initial' => $initial,
-                'values' => array_values($writeB),
+                'values' => array_values($wireWritesB),
                 'expected' => array_values($expectedB),
                 'include_error_details' => true,
             ]);
